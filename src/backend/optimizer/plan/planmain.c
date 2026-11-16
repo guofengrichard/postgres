@@ -96,6 +96,8 @@ restart:
 	root->join_cur_level = 0;
 	root->eq_classes = NIL;
 	root->ec_merging_done = false;
+	root->uniquekeys_built = false;
+	root->no_uniquekey_relids = NULL;
 	root->canon_pathkeys = NIL;
 	root->left_join_clauses = NIL;
 	root->right_join_clauses = NIL;
