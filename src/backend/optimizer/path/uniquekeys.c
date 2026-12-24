@@ -54,10 +54,13 @@ static bool joinrel_is_distinct_for_ecs(PlannerInfo *root, RelOptInfo *joinrel,
 										bool nulls_equal);
 static bool get_semijoin_rhs_relids(PlannerInfo *root, RelOptInfo *joinrel,
 									Relids *rhs_relids);
+static bool semijoin_keys_are_fixed(PlannerInfo *root, Relids rhs_relids,
+									Bitmapset *known_ecs);
 static void get_left_join_ecs(PlannerInfo *root, RelOptInfo *joinrel,
 							  List **min_lefthands, List **ecs);
 static void add_left_join_ec(PlannerInfo *root, RelOptInfo *joinrel,
-							 SpecialJoinInfo *sjinfo, EquivalenceClass *ec,
+							 OuterJoinClauseInfo *ojcinfo,
+							 EquivalenceClass *ec,
 							 List **min_lefthands, List **ecs);
 static Bitmapset *get_joined_ecs(PlannerInfo *root, RelOptInfo *joinrel,
 								 List *left_join_ecs);
@@ -82,6 +85,7 @@ static bool rel_has_uniquekey_in(PlannerInfo *root, RelOptInfo *rel,
 static bool full_nullable_rel_is_marked(PlannerInfo *root, RelOptInfo *rel,
 										Bitmapset *eclass_indexes,
 										bool nulls_equal);
+static bool rel_is_repeatable(RelOptInfo *rel);
 static Bitmapset *get_own_eclass_indexes(PlannerInfo *root, RelOptInfo *rel);
 
 
@@ -95,8 +99,6 @@ static Bitmapset *get_own_eclass_indexes(PlannerInfo *root, RelOptInfo *rel);
 bool
 joinrel_supports_distinctness(PlannerInfo *root, RelOptInfo *joinrel)
 {
-	Relids		rhs_relids;
-
 	Assert(IS_JOIN_REL(joinrel));
 
 	/* For a child join, we look at its parent; see joinrel_is_distinct_for */
@@ -105,17 +107,8 @@ joinrel_supports_distinctness(PlannerInfo *root, RelOptInfo *joinrel)
 
 	build_base_rel_uniquekeys(root);
 
-	/* If every base rel in the join has a UniqueKey, we can go ahead */
-	if (!bms_overlap(joinrel->relids, root->no_uniquekey_relids))
-		return true;
-
-	/* Otherwise, those that don't must not need one */
-	if (!get_semijoin_rhs_relids(root, joinrel, &rhs_relids))
-		return false;
-
-	return bms_is_subset(bms_intersect(joinrel->relids,
-									   root->no_uniquekey_relids),
-						 rhs_relids);
+	/* Give up if a base rel that is sure to need a UniqueKey has none */
+	return !bms_overlap(joinrel->relids, root->no_uniquekey_relids);
 }
 
 /*
@@ -316,12 +309,18 @@ grouped_rel_is_distinct_for(PlannerInfo *root, RelOptInfo *rel,
  * to each other; otherwise rows having a NULL in any of the ECs are ignored.
  *
  * A join emits each combination of its base relations' rows at most once.
- * So the join is distinct if fixing the values of the known ECs leaves only
- * one possible row for each of its base relations.  A base relation with a
- * UniqueKey within the set of known ECs can have only one row, and so it
- * fixes the value of every EC that has a member belonging to it; those ECs
- * are added to the set.  We repeat this until all base relations are
- * accounted for or we can make no more progress.
+ * So the join is distinct if fixing the values of the known ECs leaves at
+ * most one matching row in each scan of each base relation.  That holds
+ * for a base relation with a UniqueKey within the set of known ECs.  If its
+ * row is also the same in every scan, it fixes the value of every EC that
+ * has a member belonging to the relation.  We add those ECs to the set and
+ * repeat until we can make no more progress.
+ *
+ * We track two sets of relations.  unproven holds those not yet shown to
+ * return at most one matching row per scan.  unfixed holds those whose
+ * row is not yet known to be the same in every scan.  A relation that is
+ * not repeatable can leave unproven but never leaves unfixed (see
+ * rel_is_repeatable).
  *
  * If outer joins are performed within the join relation, a base relation can
  * also be represented by a null-extended row.  We regard that as one more
@@ -332,13 +331,16 @@ grouped_rel_is_distinct_for(PlannerInfo *root, RelOptInfo *rel,
  * A left join emits, for each left-hand row, either the matching right-hand
  * rows or a null-extended row, never both.  So the right-hand ECs of its
  * mergejoinable clauses are fixed once the left-hand row is, and we add them
- * to the set when the join's left-hand relations are all accounted for (see
+ * to the set when the join's left-hand relations are all fixed (see
  * get_left_join_ecs).
  *
  * A semijoin or antijoin emits each row of its left-hand side at most once,
  * whatever its right-hand side holds.  So the relations on the right-hand
- * side of such a join performed within the join relation need not be
- * accounted for.  They are found by get_semijoin_rhs_relids.
+ * side of such a join performed within the join relation need no key.  They
+ * are found by get_semijoin_rhs_relids.  But if the right-hand side is
+ * unique-ified, it can drive a nestloop that scans the left-hand side anew
+ * for each of its rows.  We must then show that at most one right-hand
+ * row can match across all scans (see semijoin_keys_are_fixed).
  *
  * The caller must have built the UniqueKeys of the base relations.
  */
@@ -349,7 +351,8 @@ joinrel_is_distinct_for_ecs(PlannerInfo *root, RelOptInfo *joinrel,
 	Bitmapset  *joined_ecs = NULL;
 	Relids		full_join_relids = NULL;
 	Relids		rhs_relids;
-	Relids		remaining;
+	Relids		unproven;
+	Relids		unfixed;
 	List	   *left_join_lefthands;
 	List	   *left_join_ecs;
 	bool		found;
@@ -361,12 +364,14 @@ joinrel_is_distinct_for_ecs(PlannerInfo *root, RelOptInfo *joinrel,
 	 * The relids of outer joins are not relations to account for, and neither
 	 * are the right-hand relations of semijoins and antijoins.
 	 */
-	remaining = bms_difference(joinrel->relids, root->outer_join_rels);
-	remaining = bms_del_members(remaining, rhs_relids);
+	unproven = bms_difference(joinrel->relids, root->outer_join_rels);
+	unproven = bms_del_members(unproven, rhs_relids);
 
 	/* Give up right away if any of the rest has no UniqueKey */
-	if (bms_overlap(remaining, root->no_uniquekey_relids))
+	if (bms_overlap(unproven, root->no_uniquekey_relids))
 		return false;
+
+	unfixed = bms_copy(unproven);
 
 	/* Find the nullable-side ECs of the left joins within this join rel */
 	get_left_join_ecs(root, joinrel, &left_join_lefthands, &left_join_ecs);
@@ -406,11 +411,11 @@ joinrel_is_distinct_for_ecs(PlannerInfo *root, RelOptInfo *joinrel,
 		/* Add the ECs of the left joins whose left-hand rels are fixed */
 		forboth(lc1, left_join_lefthands, lc2, left_join_ecs)
 		{
-			if (!bms_overlap((Relids) lfirst(lc1), remaining))
+			if (!bms_overlap((Relids) lfirst(lc1), unfixed))
 				known_ecs = bms_add_member(known_ecs, lfirst_int(lc2));
 		}
 
-		while ((relid = bms_next_member(remaining, relid)) >= 0)
+		while ((relid = bms_next_member(unproven, relid)) >= 0)
 		{
 			RelOptInfo *rel = find_base_rel(root, relid);
 
@@ -420,26 +425,28 @@ joinrel_is_distinct_for_ecs(PlannerInfo *root, RelOptInfo *joinrel,
 											 nulls_equal))
 				continue;
 
-			/*
-			 * A relation with lateral references is scanned anew for each row
-			 * of the relations it refers to, and its UniqueKeys hold only
-			 * within one scan.  So those relations have to come first.
-			 */
-			if (bms_overlap(rel->lateral_relids, remaining))
-				continue;
-
 			if (!rel_has_uniquekey_in(root, rel, known_ecs, joined_ecs,
 									  nulls_equal))
 				continue;
 
-			remaining = bms_del_member(remaining, relid);
+			unproven = bms_del_member(unproven, relid);
+
+			/* Only a repeatable rel can fix other ECs */
+			if (!rel_is_repeatable(rel))
+				continue;
+
+			unfixed = bms_del_member(unfixed, relid);
 			known_ecs = bms_add_members(known_ecs,
 										get_own_eclass_indexes(root, rel));
 			found = true;
 		}
-	} while (found && remaining != NULL);
+	} while (found);
 
-	return remaining == NULL;
+	if (unproven != NULL)
+		return false;
+
+	return rhs_relids == NULL ||
+		semijoin_keys_are_fixed(root, rhs_relids, known_ecs);
 }
 
 /*
@@ -483,6 +490,50 @@ get_semijoin_rhs_relids(PlannerInfo *root, RelOptInfo *joinrel,
 }
 
 /*
+ * semijoin_keys_are_fixed
+ *		Do the known ECs fix the expressions that the RHS of each semijoin
+ *		can be unique-ified on?
+ *
+ * If so, only one row of the unique-ified RHS can match.  The value of an
+ * expression is fixed if its EC is in known_ecs or contains a constant.
+ *
+ * rhs_relids is the set of relations found by get_semijoin_rhs_relids.
+ */
+static bool
+semijoin_keys_are_fixed(PlannerInfo *root, Relids rhs_relids,
+						Bitmapset *known_ecs)
+{
+	foreach_node(SpecialJoinInfo, sjinfo, root->join_info_list)
+	{
+		/* Ignore joins whose RHS cannot be unique-ified */
+		if (sjinfo->jointype != JOIN_SEMI ||
+			!(sjinfo->semi_can_btree || sjinfo->semi_can_hash))
+			continue;
+
+		/*
+		 * Ignore semijoins that are not performed within the join relation,
+		 * and those that are within the RHS of another semijoin or antijoin.
+		 */
+		if (!bms_is_subset(sjinfo->syn_righthand, rhs_relids) ||
+			bms_is_subset(sjinfo->syn_lefthand, rhs_relids))
+			continue;
+
+		/* build_base_rel_uniquekeys() must have looked up the ECs */
+		Assert(list_length(sjinfo->semi_rhs_ecs) ==
+			   list_length(sjinfo->semi_rhs_exprs));
+
+		foreach_node(EquivalenceClass, ec, sjinfo->semi_rhs_ecs)
+		{
+			if (ec == NULL || ec->ec_broken ||
+				(!ec->ec_has_const && !bms_is_member(ec->ec_index, known_ecs)))
+				return false;
+		}
+	}
+
+	return true;
+}
+
+/*
  * get_left_join_ecs
  *		Get the indexes of the ECs on the nullable side of the mergejoinable
  *		clauses of the left joins performed within the join relation.
@@ -508,12 +559,12 @@ get_left_join_ecs(PlannerInfo *root, RelOptInfo *joinrel,
 
 	/* In left_join_clauses, the nullable side is on the right */
 	foreach_node(OuterJoinClauseInfo, ojcinfo, root->left_join_clauses)
-		add_left_join_ec(root, joinrel, ojcinfo->sjinfo,
+		add_left_join_ec(root, joinrel, ojcinfo,
 						 ojcinfo->rinfo->right_ec, min_lefthands, ecs);
 
 	/* In right_join_clauses, the nullable side is on the left */
 	foreach_node(OuterJoinClauseInfo, ojcinfo, root->right_join_clauses)
-		add_left_join_ec(root, joinrel, ojcinfo->sjinfo,
+		add_left_join_ec(root, joinrel, ojcinfo,
 						 ojcinfo->rinfo->left_ec, min_lefthands, ecs);
 }
 
@@ -525,13 +576,18 @@ get_left_join_ecs(PlannerInfo *root, RelOptInfo *joinrel,
  */
 static void
 add_left_join_ec(PlannerInfo *root, RelOptInfo *joinrel,
-				 SpecialJoinInfo *sjinfo, EquivalenceClass *ec,
+				 OuterJoinClauseInfo *ojcinfo, EquivalenceClass *ec,
 				 List **min_lefthands, List **ecs)
 {
+	SpecialJoinInfo *sjinfo = ojcinfo->sjinfo;
 	int			ec_index;
 
 	if (sjinfo->jointype != JOIN_LEFT ||
 		!bms_is_member(sjinfo->ojrelid, joinrel->relids))
+		return;
+
+	/* A SubPlan's value can differ even for the same left-hand row */
+	if (contain_subplans((Node *) ojcinfo->rinfo->clause))
 		return;
 
 	ec_index = get_base_ec_index(root, ec);
@@ -628,6 +684,7 @@ build_base_rel_uniquekeys(PlannerInfo *root)
 	MemoryContext oldcontext;
 	Relids		no_uniquekey_relids = NULL;
 	Relids		full_join_relids = NULL;
+	Relids		rhs_relids = NULL;
 	int			rti;
 
 	if (root->uniquekeys_built)
@@ -643,12 +700,41 @@ build_base_rel_uniquekeys(PlannerInfo *root)
 	if (root->outer_join_rels != NULL)
 		build_base_eclasses(root);
 
-	/* Note the full joins, for use below */
+	/*
+	 * Note the full joins and the right-hand sides of semijoins and
+	 * antijoins, for use below.  Also look up the ECs of the expressions that
+	 * the RHS of each semijoin can be unique-ified on, for use in
+	 * semijoin_keys_are_fixed().
+	 */
 	foreach_node(SpecialJoinInfo, sjinfo, root->join_info_list)
 	{
+		ListCell   *lc1,
+				   *lc2;
+
 		if (sjinfo->jointype == JOIN_FULL)
 			full_join_relids = bms_add_member(full_join_relids,
 											  sjinfo->ojrelid);
+		else if (sjinfo->jointype == JOIN_SEMI ||
+				 sjinfo->jointype == JOIN_ANTI)
+			rhs_relids = bms_add_members(rhs_relids, sjinfo->syn_righthand);
+
+		/* These lists are empty if the RHS cannot be unique-ified */
+		forboth(lc1, sjinfo->semi_rhs_exprs, lc2, sjinfo->semi_operators)
+		{
+			Expr	   *expr = (Expr *) lfirst(lc1);
+			Oid			opno = lfirst_oid(lc2);
+			Oid			lefttype,
+						righttype;
+			EquivalenceClass *ec;
+
+			op_input_types(opno, &lefttype, &righttype);
+			ec = get_eclass_for_sort_expr(root, expr,
+										  get_mergejoin_opfamilies(opno),
+										  righttype,
+										  exprCollation((Node *) expr),
+										  0, NULL, false);
+			sjinfo->semi_rhs_ecs = lappend(sjinfo->semi_rhs_ecs, ec);
+		}
 	}
 
 	for (rti = 1; rti < root->simple_rel_array_size; rti++)
@@ -677,7 +763,12 @@ build_base_rel_uniquekeys(PlannerInfo *root)
 			!root->simple_rte_array[rti]->inh)
 			build_subquery_rel_uniquekeys(root, rel);
 
-		if (rel->uniquekeys == NIL)
+		/*
+		 * Remember the rels that have no UniqueKeys.  Leave out those on the
+		 * RHS of a semijoin or antijoin, since they need one only in join
+		 * relations that lie within that RHS.
+		 */
+		if (rel->uniquekeys == NIL && !bms_is_member(rti, rhs_relids))
 			no_uniquekey_relids = bms_add_member(no_uniquekey_relids, rti);
 	}
 
@@ -1260,6 +1351,25 @@ full_nullable_rel_is_marked(PlannerInfo *root, RelOptInfo *rel,
 }
 
 /*
+ * rel_is_repeatable
+ *		Can we rely on repeated scans of this base relation returning the
+ *		same rows?
+ *
+ * A relation with LATERAL references is not repeatable, because its rows
+ * depend on the current rows of other relations.  A subquery is not either,
+ * because each scan can compute it anew, and the result can depend on
+ * volatile functions or on the order in which its input rows arrive.  For
+ * now we only treat plain relations as repeatable.
+ */
+static bool
+rel_is_repeatable(RelOptInfo *rel)
+{
+	Assert(rel->reloptkind == RELOPT_BASEREL);
+
+	return rel->lateral_relids == NULL && rel->rtekind == RTE_RELATION;
+}
+
+/*
  * get_own_eclass_indexes
  *		Get the indexes of the ECs that have a member belonging to the given
  *		base relation alone.
@@ -1290,7 +1400,9 @@ get_own_eclass_indexes(PlannerInfo *root, RelOptInfo *rel)
 
 		foreach_node(EquivalenceMember, em, ec->ec_members)
 		{
-			if (bms_equal(em->em_relids, rel->relids))
+			/* A SubPlan's value can differ even for the same row */
+			if (bms_equal(em->em_relids, rel->relids) &&
+				!contain_subplans((Node *) em->em_expr))
 			{
 				result = bms_add_member(result, i);
 				break;

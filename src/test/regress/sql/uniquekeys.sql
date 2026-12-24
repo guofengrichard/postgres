@@ -194,6 +194,13 @@ select distinct a.id, n.w from uk_a a left join uk_n n on a.x = n.u;
 explain (costs off)
 select distinct a.id, n.u from uk_a a join uk_n n on a.x = n.w;
 
+-- a relation with lateral references can return a different row in each scan,
+-- so having one row per scan does not limit the relations joined to it
+explain (costs off)
+select distinct s.id
+from uk_a a left join lateral (select b.id, a.x + 0 as k from uk_b b) s on true
+where s.k = a.id;
+
 -- outer joins
 explain (costs off)
 select distinct a.id, b.y from uk_a a left join uk_b b on a.x = b.id;
@@ -283,6 +290,12 @@ select distinct a.id
 from uk_a a left join uk_b b on a.y = b.id
   join lateral (select max(c.x) as m from uk_c c where c.y = b.y) s on true;
 
+-- a subquery can return a different row in each scan too
+explain (costs off)
+select distinct s.x
+from uk_a a join (select x, random()::int as r from uk_b group by x) s
+  on a.id = s.r;
+
 -- semijoins and antijoins
 explain (costs off)
 select distinct b.id from uk_b b
@@ -295,6 +308,30 @@ where not exists (select 1 from uk_c c where c.x = b.x);
 explain (costs off)
 select distinct b.x from uk_b b
 where exists (select 1 from uk_c c where c.x = b.x);
+
+-- only one row of the unique-ified right-hand side can match each s.x
+explain (costs off)
+select distinct s.x
+from (select x from uk_a group by x) s
+where exists (select 1 from uk_b b where b.x = s.x);
+
+-- but s.x does not fix s.r, which can be different in each scan
+explain (costs off)
+select distinct s.x
+from (select x, random()::int as r from uk_a group by x) s
+where exists (select 1 from uk_b b where b.x = s.r);
+
+-- all the columns that the right-hand side is made unique on must be fixed
+explain (costs off)
+select distinct s.x
+from (select x, random()::int as r from uk_a group by x) s
+where (s.x, s.r) in (select b.x, b.y from uk_b b);
+
+-- b's row is fixed here, but the left join can null it in only some scans
+explain (costs off)
+select distinct a.id
+from uk_a a left join uk_b b on a.id = b.id and random() < 0.5
+where coalesce(b.id, 2) in (select c.x from uk_c c);
 
 -- DISTINCT ON needs its step, as do set-returning functions in the targetlist
 explain (costs off)
@@ -314,6 +351,22 @@ select id, count(*) from uk_a group by id;
 -- as do set-returning functions in the grouping columns
 explain (costs off)
 select id, generate_series(1, 2) g from uk_a group by id, g;
+
+-- as do volatile functions there, which a SubPlan can hide
+explain (costs off)
+select id, random() r from uk_a group by id, r;
+
+explain (costs off)
+select id, (select random() where a.id > 0) r from uk_a a group by id, r;
+
+-- a SubPlan's value is not fixed by the row it is computed for
+explain (costs off)
+select distinct a.id
+from uk_a a join uk_b b on b.id = (select a.x + random()::int);
+
+explain (costs off)
+select distinct a.id, d.b
+from uk_a a left join uk_d d on d.a = (select a.x + random()::int);
 
 -- DISTINCT over grouped input needs all the grouping columns
 explain (costs off)

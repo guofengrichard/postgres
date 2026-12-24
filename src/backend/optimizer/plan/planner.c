@@ -4297,6 +4297,7 @@ static bool
 is_redundant_grouping(PlannerInfo *root, RelOptInfo *input_rel)
 {
 	Query	   *parse = root->parse;
+	List	   *groupExprs;
 	List	   *pathkeys;
 
 	if (parse->groupClause == NIL || parse->groupingSets ||
@@ -4305,6 +4306,16 @@ is_redundant_grouping(PlannerInfo *root, RelOptInfo *input_rel)
 
 	/* SRFs in the grouping columns multiply the rows of the input paths */
 	if (parse->hasTargetSRFs)
+		return false;
+
+	/*
+	 * Without the step, volatile grouping columns can be evaluated twice.  A
+	 * SubPlan can hide volatile functions, so treat it as volatile.
+	 */
+	groupExprs = get_sortgrouplist_exprs(parse->groupClause,
+										 root->processed_tlist);
+	if (contain_volatile_functions((Node *) groupExprs) ||
+		contain_subplans((Node *) groupExprs))
 		return false;
 
 	/*

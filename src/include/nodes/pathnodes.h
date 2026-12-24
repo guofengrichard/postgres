@@ -441,7 +441,10 @@ struct PlannerInfo
 	/* set true once the base relations' UniqueKeys have been built */
 	bool		uniquekeys_built;
 
-	/* base relations that have no UniqueKeys */
+	/*
+	 * base relations that have no UniqueKeys, except those on the right-hand
+	 * side of a semijoin or antijoin, which may not need any
+	 */
 	Relids		no_uniquekey_relids;
 
 	/* list of "canonical" PathKeys */
@@ -3260,6 +3263,9 @@ typedef struct PlaceHolderVar
  * true.  (You might expect that this information would be computed during
  * join planning; but it's helpful to have it available during planning of
  * parameterized table scans, so we store it in the SpecialJoinInfo structs.)
+ * semi_rhs_ecs caches the EquivalenceClasses that contain the semi_rhs_exprs,
+ * with a NULL entry for each expression that has none.  It is not set until
+ * the base relations' UniqueKeys are built.
  *
  * For purposes of join selectivity estimation, we create transient
  * SpecialJoinInfo structures for regular inner joins; so it is possible
@@ -3294,6 +3300,7 @@ typedef struct SpecialJoinInfo
 	bool		semi_can_hash;	/* true if semi_operators are all hash */
 	List	   *semi_operators; /* OIDs of equality join operators */
 	List	   *semi_rhs_exprs; /* righthand-side expressions of these ops */
+	List	   *semi_rhs_ecs pg_node_attr(copy_as_scalar, equal_ignore, read_write_ignore);
 } SpecialJoinInfo;
 
 /*

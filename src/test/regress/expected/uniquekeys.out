@@ -710,6 +710,23 @@ select distinct a.id, n.u from uk_a a join uk_n n on a.x = n.w;
                ->  Seq Scan on uk_a a
 (10 rows)
 
+-- a relation with lateral references can return a different row in each scan,
+-- so having one row per scan does not limit the relations joined to it
+explain (costs off)
+select distinct s.id
+from uk_a a left join lateral (select b.id, a.x + 0 as k from uk_b b) s on true
+where s.k = a.id;
+                   QUERY PLAN                   
+------------------------------------------------
+ Unique
+   ->  Sort
+         Sort Key: b.id
+         ->  Nested Loop
+               ->  Seq Scan on uk_a a
+               ->  Seq Scan on uk_b b
+                     Filter: (a.id = (a.x + 0))
+(7 rows)
+
 -- outer joins
 explain (costs off)
 select distinct a.id, b.y from uk_a a left join uk_b b on a.x = b.id;
@@ -1014,6 +1031,24 @@ from uk_a a left join uk_b b on a.y = b.id
          Replaces: MinMaxAggregate
 (8 rows)
 
+-- a subquery can return a different row in each scan too
+explain (costs off)
+select distinct s.x
+from uk_a a join (select x, random()::int as r from uk_b group by x) s
+  on a.id = s.r;
+                    QUERY PLAN                     
+---------------------------------------------------
+ HashAggregate
+   Group Key: uk_b.x
+   ->  Hash Join
+         Hash Cond: (((random())::integer) = a.id)
+         ->  HashAggregate
+               Group Key: uk_b.x
+               ->  Seq Scan on uk_b
+         ->  Hash
+               ->  Seq Scan on uk_a a
+(9 rows)
+
 -- semijoins and antijoins
 explain (costs off)
 select distinct b.id from uk_b b
@@ -1056,6 +1091,83 @@ where exists (select 1 from uk_c c where c.x = b.x);
                      Group Key: c.x
                      ->  Seq Scan on uk_c c
 (9 rows)
+
+-- only one row of the unique-ified right-hand side can match each s.x
+explain (costs off)
+select distinct s.x
+from (select x from uk_a group by x) s
+where exists (select 1 from uk_b b where b.x = s.x);
+             QUERY PLAN             
+------------------------------------
+ Hash Right Semi Join
+   Hash Cond: (b.x = uk_a.x)
+   ->  Seq Scan on uk_b b
+   ->  Hash
+         ->  HashAggregate
+               Group Key: uk_a.x
+               ->  Seq Scan on uk_a
+(7 rows)
+
+-- but s.x does not fix s.r, which can be different in each scan
+explain (costs off)
+select distinct s.x
+from (select x, random()::int as r from uk_a group by x) s
+where exists (select 1 from uk_b b where b.x = s.r);
+                    QUERY PLAN                    
+--------------------------------------------------
+ HashAggregate
+   Group Key: uk_a.x
+   ->  Hash Join
+         Hash Cond: (((random())::integer) = b.x)
+         ->  HashAggregate
+               Group Key: uk_a.x
+               ->  Seq Scan on uk_a
+         ->  Hash
+               ->  HashAggregate
+                     Group Key: b.x
+                     ->  Seq Scan on uk_b b
+(11 rows)
+
+-- all the columns that the right-hand side is made unique on must be fixed
+explain (costs off)
+select distinct s.x
+from (select x, random()::int as r from uk_a group by x) s
+where (s.x, s.r) in (select b.x, b.y from uk_b b);
+                              QUERY PLAN                               
+-----------------------------------------------------------------------
+ HashAggregate
+   Group Key: uk_a.x
+   ->  Hash Right Semi Join
+         Hash Cond: ((b.x = uk_a.x) AND (b.y = ((random())::integer)))
+         ->  Seq Scan on uk_b b
+         ->  Hash
+               ->  HashAggregate
+                     Group Key: uk_a.x
+                     ->  Seq Scan on uk_a
+(9 rows)
+
+-- b's row is fixed here, but the left join can null it in only some scans
+explain (costs off)
+select distinct a.id
+from uk_a a left join uk_b b on a.id = b.id and random() < 0.5
+where coalesce(b.id, 2) in (select c.x from uk_c c);
+                           QUERY PLAN                            
+-----------------------------------------------------------------
+ HashAggregate
+   Group Key: a.id
+   ->  Hash Join
+         Hash Cond: (COALESCE(b.id, 2) = c.x)
+         ->  Hash Left Join
+               Hash Cond: (a.id = b.id)
+               Join Filter: (random() < '0.5'::double precision)
+               ->  Seq Scan on uk_a a
+               ->  Hash
+                     ->  Seq Scan on uk_b b
+         ->  Hash
+               ->  HashAggregate
+                     Group Key: c.x
+                     ->  Seq Scan on uk_c c
+(14 rows)
 
 -- DISTINCT ON needs its step, as do set-returning functions in the targetlist
 explain (costs off)
@@ -1108,6 +1220,62 @@ select id, generate_series(1, 2) g from uk_a group by id, g;
    ->  ProjectSet
          ->  Seq Scan on uk_a
 (4 rows)
+
+-- as do volatile functions there, which a SubPlan can hide
+explain (costs off)
+select id, random() r from uk_a group by id, r;
+        QUERY PLAN         
+---------------------------
+ HashAggregate
+   Group Key: id, random()
+   ->  Seq Scan on uk_a
+(3 rows)
+
+explain (costs off)
+select id, (select random() where a.id > 0) r from uk_a a group by id, r;
+                 QUERY PLAN                  
+---------------------------------------------
+ HashAggregate
+   Group Key: a.id, (SubPlan expr_1)
+   ->  Seq Scan on uk_a a
+         SubPlan expr_1
+           ->  Result
+                 One-Time Filter: (a.id > 0)
+(6 rows)
+
+-- a SubPlan's value is not fixed by the row it is computed for
+explain (costs off)
+select distinct a.id
+from uk_a a join uk_b b on b.id = (select a.x + random()::int);
+                  QUERY PLAN                  
+----------------------------------------------
+ HashAggregate
+   Group Key: a.id
+   ->  Hash Join
+         Hash Cond: ((SubPlan expr_1) = b.id)
+         ->  Seq Scan on uk_a a
+         ->  Hash
+               ->  Seq Scan on uk_b b
+         SubPlan expr_1
+           ->  Result
+(9 rows)
+
+explain (costs off)
+select distinct a.id, d.b
+from uk_a a left join uk_d d on d.a = (select a.x + random()::int);
+                      QUERY PLAN                       
+-------------------------------------------------------
+ HashAggregate
+   Group Key: a.id, d.b
+   ->  Merge Right Join
+         Merge Cond: (d.a = ((SubPlan expr_1)))
+         ->  Index Only Scan using uk_d_pkey on uk_d d
+         ->  Sort
+               Sort Key: ((SubPlan expr_1))
+               ->  Seq Scan on uk_a a
+                     SubPlan expr_1
+                       ->  Result
+(10 rows)
 
 -- DISTINCT over grouped input needs all the grouping columns
 explain (costs off)
